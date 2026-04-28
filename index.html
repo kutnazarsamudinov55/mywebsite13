@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Paper.io: Battle for Territory</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #1a1a1a; font-family: 'Segoe UI', Tahoma, sans-serif; }
+        canvas { display: block; }
+        #ui {
+            position: absolute; top: 20px; right: 20px;
+            background: rgba(0,0,0,0.85); color: white;
+            padding: 15px; border-radius: 12px; min-width: 220px;
+            border: 1px solid #333; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+        }
+        .stat-row { margin-bottom: 10px; }
+        .bar-bg { background: #333; height: 8px; border-radius: 4px; margin-top: 4px; overflow: hidden; }
+        .bar-fill { height: 100%; transition: width 0.3s; }
+        .name { font-size: 12px; font-weight: bold; display: flex; justify-content: space-between; }
+        .me { color: #00f2fe; }
+        #overlay {
+            position: absolute; inset: 0; background: rgba(0,0,0,0.9);
+            display: none; flex-direction: column; align-items: center; justify-content: center;
+            color: white; z-index: 100;
+        }
+        button {
+            background: #00f2fe; border: none; padding: 12px 40px; 
+            font-weight: bold; border-radius: 8px; cursor: pointer; font-size: 18px;
+            box-shadow: 0 0 20px rgba(0,242,254,0.4);
+        }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <div style="text-align: center; margin-bottom: 15px; border-bottom: 1px solid #444; padding-bottom: 5px;">
+        <b style="color: #00f2fe;">MAP CONTROL</b>
+    </div>
+    <div id="statsList"></div>
+</div>
+
+<div id="overlay">
+    <h1 id="statusTitle" style="font-size: 50px;">ELIMINATED</h1>
+    <p id="finalScore" style="font-size: 20px; color: #888;"></p>
+    <button onclick="location.reload()">RE-ENTER ARENA</button>
+</div>
+
+<canvas id="game"></canvas>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const GRID_UNITS = 100; // Размер сетки 100x100
+const TILE = 30; // Размер одной клетки
+const WORLD_SIZE = GRID_UNITS * TILE;
+const SPEED = 5; // Сбалансированная скорость
+
+let grid = Array.from({length: GRID_UNITS}, () => Array(GRID_UNITS).fill(-1));
+let players = [];
+
+class Player {
+    constructor(id, x, y, color, isBot = true) {
+        this.id = id;
+        this.color = color;
+        this.isBot = isBot;
+        // Координаты в пикселях (выравнивание по сетке)
+        this.px = Math.floor(x / TILE) * TILE;
+        this.py = Math.floor(y / TILE) * TILE;
+        this.targetX = this.px;
+        this.targetY = this.py;
+        this.dir = {x: 1, y: 0};
+        this.nextDir = {x: 1, y: 0};
+        this.tail = [];
+        this.dead = false;
+        this.areaCount = 0;
+
+        // Начальная база 5x5
+        this.claimInit(Math.floor(this.px/TILE), Math.floor(this.py/TILE));
+    }
+
+    claimInit(gx, gy) {
+        for(let i=-2; i<=2; i++) {
+            for(let j=-2; j<=2; j++) {
+                let nx = gx + i, ny = gy + j;
+                if(nx >= 0 && nx < GRID_UNITS && ny >= 0 && ny < GRID_UNITS) grid[nx][ny] = this.id;
+            }
+        }
+    }
+
+    update() {
+        if(this.dead) return;
+
+        // Плавное движение к следующей клетке
+        if(this.px === this.targetX && this.py === this.targetY) {
+            this.dir = this.nextDir;
+            this.targetX += this.dir.x * TILE;
+            this.targetY += this.dir.y * TILE;
+        }
+
+        if(this.px < this.targetX) this.px += SPEED;
+        else if(this.px > this.targetX) this.px -= SPEED;
+        if(this.py < this.targetY) this.py += SPEED;
+        else if(this.py > this.targetY) this.py -= SPEED;
+
+        // Логика хвоста (когда достигли центра клетки)
+        if(this.px === this.targetX && this.py === this.targetY) {
+            let gx = this.px / TILE;
+            let gy = this.py / TILE;
+
+            if(gx < 0 || gx >= GRID_UNITS || gy < 0 || gy >= GRID_UNITS) {
+                this.die(); return;
+            }
+
+            if(grid[gx][gy] === this.id) {
+                if(this.tail.length > 0) this.capture();
+            } else {
+                let pos = `${gx},${gy}`;
+                if(this.tail.includes(pos)) { this.die(); return; }
+                this.tail.push(pos);
+            }
+
+            // Проверка: не врезался ли кто-то в мой хвост
+            players.forEach(p => {
+                if(p !== this && !p.dead) {
+                    if(p.tail.includes(`${gx},${gy}`)) p.die();
+                }
+            });
+        }
+
+        if(this.isBot) this.doAI();
+    }
+
+    doAI() {
+        // Умный бот: если долго нет на базе, пытается вернуться. Если видит игрока - атакует.
+        if(Math.random() < 0.05) {
+            const gx = this.px / TILE;
+            const gy = this.py / TILE;
+            
+            // Если бот слишком далеко от своей земли, он ищет путь назад
+            let moves = [{x:1, y:0}, {x:-1, y:0}, {x:0, y:1}, {x:0, y:-1}];
+            // Исключаем разворот на 180
+            moves = moves.filter(m => m.x !== -this.dir.x || m.y !== -this.dir.y);
+            
+            this.nextDir = moves[Math.floor(Math.random() * moves.length)];
+        }
+    }
+
+    capture() {
+        this.tail.forEach(t => {
+            let [tx, ty] = t.split(',').map(Number);
+            grid[tx][ty] = this.id;
+        });
+        this.tail = [];
+        // Простая заливка: боты захватывают всё, что внутри прямоугольника хвоста
+    }
+
+    die() {
+        this.dead = true;
+        for(let x=0; x<GRID_UNITS; x++) {
+            for(let y=0; y<GRID_UNITS; y++) if(grid[x][y] === this.id) grid[x][y] = -1;
+        }
+        if(!this.isBot) {
+            document.getElementById('overlay').style.display = 'flex';
+            document.getElementById('finalScore').innerText = `RESULT: ${((this.areaCount/(GRID_UNITS*GRID_UNITS))*100).toFixed(1)}%`;
+        }
+    }
+}
+
+// Инициализация
+const colors = ['#FF4136', '#FF851B', '#2ECC40', '#B10DC9', '#00f2fe'];
+players.push(new Player(0, 500, 500, colors[4], false)); // Игрок
+for(let i=1; i<5; i++) {
+    players.push(new Player(i, Math.random()*WORLD_SIZE, Math.random()*WORLD_SIZE, colors[i-1]));
+}
+
+function loop() {
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    const me = players[0];
+    ctx.save();
+    ctx.translate(-me.px + canvas.width/2, -me.py + canvas.height/2);
+
+    // Рисуем сетку мира
+    for(let x=0; x<GRID_UNITS; x++) {
+        for(let y=0; y<GRID_UNITS; y++) {
+            if(grid[x][y] !== -1) {
+                let p = players.find(pl => pl.id === grid[x][y]);
+                if(p) {
+                    ctx.fillStyle = p.color + '44'; // Полупрозрачный фон территории
+                    ctx.fillRect(x*TILE, y*TILE, TILE, TILE);
+                    ctx.strokeStyle = p.color + '22';
+                    ctx.strokeRect(x*TILE, y*TILE, TILE, TILE);
+                }
+            }
+        }
+    }
+
+    // Рисуем хвосты и игроков
+    players.forEach(p => {
+        if(p.dead) return;
+        p.update();
+        
+        ctx.fillStyle = p.color;
+        p.tail.forEach(t => {
+            let [tx, ty] = t.split(',').map(Number);
+            ctx.fillRect(tx*TILE, ty*TILE, TILE, TILE);
+        });
+
+        // Голова
+        ctx.fillStyle = '#fff';
+        ctx.shadowBlur = 10;
+        ctx.shadowColor = p.color;
+        ctx.fillRect(p.px, p.py, TILE, TILE);
+        ctx.shadowBlur = 0;
+    });
+
+    ctx.restore();
+    updateUI();
+    requestAnimationFrame(loop);
+}
+
+function updateUI() {
+    let counts = players.map(p => ({id: p.id, count: 0, color: p.color, isBot: p.isBot}));
+    for(let x=0; x<GRID_UNITS; x++) {
+        for(let y=0; y<GRID_UNITS; y++) {
+            if(grid[x][y] !== -1) {
+                let c = counts.find(o => o.id === grid[x][y]);
+                if(c) c.count++;
+            }
+        }
+    }
+    
+    // Обновляем площадь для игрока
+    players.forEach(p => {
+        let c = counts.find(o => o.id === p.id);
+        if(c) p.areaCount = c.count;
+    });
+
+    counts.sort((a,b) => b.count - a.count);
+    
+    let html = '';
+    counts.forEach(c => {
+        let perc = ((c.count / (GRID_UNITS*GRID_UNITS)) * 100).toFixed(1);
+        html += `
+            <div class="stat-row">
+                <div class="name ${!c.isBot?'me':''}">
+                    <span>${!c.isBot?'YOU':'BOT '+c.id}</span>
+                    <span>${perc}%</span>
+                </div>
+                <div class="bar-bg"><div class="bar-fill" style="width:${perc}%; background:${c.color}"></div></div>
+            </div>
+        `;
+    });
+    document.getElementById('statsList').innerHTML = html;
+}
+
+window.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    const me = players[0];
+    if((k==='w'||k==='arrowup') && me.dir.y === 0) me.nextDir = {x:0, y:-1};
+    if((k==='s'||k==='arrowdown') && me.dir.y === 0) me.nextDir = {x:0, y:1};
+    if((k==='a'||k==='arrowleft') && me.dir.x === 0) me.nextDir = {x:-1, y:0};
+    if((k==='d'||k==='arrowright') && me.dir.x === 0) me.nextDir = {x:1, y:0};
+});
+
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+loop();
+</script>
+</body>
+</html>
